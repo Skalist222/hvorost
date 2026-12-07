@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 umask 077
 MODE=${1:-install}
-PORT=${PORT:-443}
+PORT=${PORT:-23356}
 SNI=${SNI:-www.apple.com}
 SERVER_ADDR=${SERVER_ADDR:-}
 XRAY_VERSION=${XRAY_VERSION:-v26.11.9}
