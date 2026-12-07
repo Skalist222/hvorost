@@ -5,10 +5,9 @@ MODE=${1:-install}
 PORT=${PORT:-443}
 SNI=${SNI:-www.apple.com}
 SERVER_ADDR=${SERVER_ADDR:-}
-XRAY_VERSION=${XRAY_VERSION:-v26.7.28}
 CONF=/usr/local/etc/xray/config.json
 XRAY=/usr/local/bin/xray
-OUT=/root/xray-client/v4
+OUT=/root/xray-client/v5
 say(){ printf '\n[+] %s\n' "$*"; }
 die(){ printf '\n[!] %s\n' "$*" >&2; exit 1; }
 case "$MODE" in
@@ -18,7 +17,7 @@ case "$MODE" in
 esac
 [[ $EUID == 0 ]] || die 'Run as root.'
 if [[ $MODE == show ]]; then
- [[ -s $OUT/vless.txt ]] || die 'No successful v4 installation found.'
+ [[ -s $OUT/vless.txt ]] || die 'No successful v5 installation found.'
  cat "$OUT/vless.txt"; printf %s "$(cat "$OUT/vless.txt")" | qrencode -t ANSIUTF8; exit 0
 fi
 if [[ $MODE == status ]]; then
@@ -33,14 +32,13 @@ fi
 [[ -d /run/systemd/system ]] || die 'systemd is required.'
 [[ $PORT =~ ^[0-9]{1,5}$ ]] || die 'Invalid PORT.'
 PORT=$((10#$PORT)); (( PORT >= 1 && PORT <= 65535 )) || die 'Invalid PORT.'
-[[ $XRAY_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Invalid XRAY_VERSION."
 [[ $SNI =~ ^[A-Za-z0-9][A-Za-z0-9.-]+$ && $SNI == *.* ]] || die 'Invalid SNI hostname.'
 if [[ -x $XRAY && $MODE == install ]]; then
  die 'Xray already exists. Use replace explicitly (backup and rollback included), or show.'
 fi
 if [[ $MODE == replace && ( ! -x $XRAY || ! -s $CONF ) ]]; then die 'Existing official Xray installation not found. Use install.'; fi
 command -v flock >/dev/null || die 'flock is required.'
-exec 9>/run/lock/hvorost-v4.lock
+exec 9>/run/lock/hvorost-v5.lock
 flock -n 9 || die 'Another installer is running.'
 TMP=$(mktemp -d); BACKUP=''; CHANGED=0; SUCCESS=0; WAS_ACTIVE=0; WAS_ENABLED=0; FIREWALL_ADDED=0
 cleanup(){
@@ -48,13 +46,13 @@ cleanup(){
  trap - EXIT
  if (( ! SUCCESS && CHANGED )); then
   echo '[!] Installation failed. Restoring previous configuration.' >&2
-  if [[ -f $TMP/status.json && -n $BACKUP ]]; then cp -- "$TMP/status.json" "$BACKUP/failed-status.json" || true; fi
+  if [[ -n $BACKUP ]]; then
+   if [[ -f $TMP/status.json ]]; then cp -- "$TMP/status.json" "$BACKUP/failed-status.json" || true; fi
+   for logfile in "$TMP"/client-*.log; do [[ ! -f $logfile ]] || cp -- "$logfile" "$BACKUP/" || true; done
+  fi
   echo "Backup and available failure report: $BACKUP" >&2
   if [[ -n $BACKUP ]]; then
    systemctl stop xray || true
-   if [[ -f $BACKUP/xray ]]; then
-    cp -a -- "$BACKUP/xray" "$XRAY.rollback" && mv -f -- "$XRAY.rollback" "$XRAY" || echo 'Manual binary restore required' >&2
-   fi
    cp -a -- "$BACKUP/config.json" "$CONF" || echo 'Manual config restore required' >&2
   fi
   if (( WAS_ACTIVE )); then systemctl restart xray || true; else systemctl stop xray || true; fi
@@ -98,40 +96,22 @@ if [[ -n $listeners ]]; then
  while IFS= read -r line; do [[ $line == *"pid=$oldpid,"* ]] || die "TCP $PORT occupied by another process."; done <<< "$listeners"
 fi
 if [[ ! -x $XRAY ]]; then
- say "Installing official Xray $XRAY_VERSION"
+ say "Installing official Xray"
  curl -fsSL --retry 2 -o "$TMP/official-install.sh" https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh
- bash "$TMP/official-install.sh" install --version "$XRAY_VERSION"
+ bash "$TMP/official-install.sh" install
 else
- say 'Existing Xray found; staging requested release before replacing it'
+ say 'Existing Xray found; keeping installed core version'
 fi
 [[ -x $XRAY && -f $CONF ]] || die 'Official installer did not create expected files.'
 systemctl show -p ExecStart --value xray | grep -Fq "$CONF" || die 'Unexpected Xray systemd config path.'
-if systemctl is-active --quiet xray; then [[ $MODE != replace ]] || WAS_ACTIVE=1; fi
-if systemctl is-enabled --quiet xray; then [[ $MODE != replace ]] || WAS_ENABLED=1; fi
+if systemctl is-active --quiet xray; then WAS_ACTIVE=1; fi
+if systemctl is-enabled --quiet xray; then WAS_ENABLED=1; fi
 SERVICE_USER=$(systemctl show -p User --value xray); SERVICE_USER=${SERVICE_USER:-root}
 SERVICE_GROUP=$(systemctl show -p Group --value xray); SERVICE_GROUP=${SERVICE_GROUP:-$(id -gn "$SERVICE_USER")}
 BACKUP=$(mktemp -d /root/hvorost-backup.XXXXXXXX)
 cp -a -- "$CONF" "$BACKUP/config.json"
-cp -a -- "$XRAY" "$BACKUP/xray"
-# Stage a verified binary. Do not touch the live service until config validation.
-if [[ $MODE == replace ]]; then
- case $(uname -m) in x86_64) arch=64;; aarch64|arm64) arch=arm64-v8a;; *) die 'Supported CPU: amd64/arm64';; esac
- url="https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/Xray-linux-$arch.zip"
- curl -fL --retry 2 -o "$TMP/core.zip" "$url"
- curl -fL --retry 2 -o "$TMP/core.dgst" "$url.dgst"
- expected=$(awk -F '= ' '/256=/ {print $2}' "$TMP/core.dgst" | tr -d '\r')
- actual=$(sha256sum "$TMP/core.zip" | awk '{print $1}')
- [[ $expected =~ ^[[:xdigit:]]{64}$ && ${expected,,} == "$actual" ]] || die 'Release checksum mismatch.'
- unzip -p "$TMP/core.zip" xray > "$TMP/xray"
- chmod 0700 "$TMP/xray"
-else
- cp -- "$XRAY" "$TMP/xray"
- chmod 0700 "$TMP/xray"
-fi
-CANDIDATE="$TMP/xray"
-reported=$("$CANDIDATE" version | head -n 1)
-printf '%s\n' "$reported"
-[[ $reported == "Xray ${XRAY_VERSION#v} "* ]] || die 'Unexpected Xray version.' 
+CANDIDATE="$XRAY"
+"$CANDIDATE" version
 say "Previous configuration saved to $BACKUP"
 say 'Generating keys, UUID and minimal configs'
 python3 - "$TMP" "$SERVER_ADDR" "$PORT" "$SNI" <<'PY'
@@ -143,28 +123,22 @@ pub=subprocess.check_output(['openssl','pkey','-inform','DER','-pubout','-outfor
 assert len(priv)==48 and priv[:16]==bytes.fromhex('302e020100300506032b656e04220420')
 assert len(pub)==44 and pub[:12]==bytes.fromhex('302a300506032b656e032100')
 private,public=b64(priv[-32:]),b64(pub[-32:]); uid=str(uuid.uuid4()); sid=secrets.token_hex(8)
-flow='xtls-rprx-vision'
-server={'log':{'loglevel':'info'},'inbounds':[{'listen':'0.0.0.0','port':port,'protocol':'vless','settings':{'clients':[{'id':uid,'flow':flow,'email':'hvorost'}],'decryption':'none'},'streamSettings':{'network':'tcp','security':'reality','realitySettings':{'show':False,'target':sni+':443','serverNames':[sni],'privateKey':private,'shortIds':[sid]}}}],'outbounds':[{'protocol':'freedom','tag':'direct'}]}
-client={'log':{'loglevel':'warning'},'inbounds':[{'listen':'127.0.0.1','port':10808,'protocol':'socks','settings':{'auth':'noauth','udp':True},'tag':'socks'},{'listen':'127.0.0.1','port':10809,'protocol':'http','tag':'http'}],'outbounds':[{'protocol':'vless','tag':'proxy','settings':{'vnext':[{'address':addr,'port':port,'users':[{'id':uid,'encryption':'none','flow':flow}]}]},'streamSettings':{'network':'tcp','security':'reality','realitySettings':{'fingerprint':'chrome','serverName':sni,'publicKey':public,'shortId':sid,'spiderX':'/'}}}]}
+path='/'+secrets.token_hex(8)+'/'
+server={'log':{'loglevel':'info'},'inbounds':[{'listen':'0.0.0.0','port':port,'protocol':'vless','settings':{'clients':[{'id':uid,'email':'hvorost'}],'decryption':'none'},'streamSettings':{'network':'xhttp','security':'reality','xhttpSettings':{'path':path,'mode':'auto'},'realitySettings':{'show':False,'target':sni+':443','serverNames':[sni],'privateKey':private,'shortIds':[sid]}}}],'outbounds':[{'protocol':'freedom','tag':'direct'}]}
+client={'log':{'loglevel':'info'},'inbounds':[{'listen':'127.0.0.1','port':10808,'protocol':'socks','settings':{'auth':'noauth','udp':True},'tag':'socks'},{'listen':'127.0.0.1','port':10809,'protocol':'http','tag':'http'}],'outbounds':[{'protocol':'vless','tag':'proxy','mux':{'enabled':False},'settings':{'vnext':[{'address':addr,'port':port,'users':[{'id':uid,'encryption':'none'}]}]},'streamSettings':{'network':'xhttp','security':'reality','xhttpSettings':{'path':path,'mode':'stream-one'},'realitySettings':{'fingerprint':'chrome','serverName':sni,'publicKey':public,'shortId':sid,'spiderX':'/'}}}]}
 def write(name,obj): (p/name).write_text(json.dumps(obj,indent=2)+'\n')
-write('server.json',server); write('client.json',client)
-r=client['outbounds'][0]['streamSettings']['realitySettings']; r['password']=r.pop('publicKey'); write('client-modern.json',client)
-r['publicKey']=r.pop('password'); r['fingerprint']='edge'; write('client-edge.json',client)
-params={'encryption':'none','security':'reality','type':'tcp','flow':flow,'sni':sni,'fp':'chrome','pbk':public,'sid':sid,'spx':'/','headerType':'none'}
-(p/'vless.txt').write_text(f'vless://{uid}@{addr}:{port}?{urllib.parse.urlencode(params)}#HVOROST-v4-chrome\n')
-params['fp']='edge'
-(p/'vless-edge.txt').write_text(f'vless://{uid}@{addr}:{port}?{urllib.parse.urlencode(params)}#HVOROST-v4-edge\n')
+write('server.json',server)
+for mode in ('stream-one','stream-up'):
+    stream=client['outbounds'][0]['streamSettings']; stream['xhttpSettings']['mode']=mode
+    write(f'client-{mode}.json',client)
+    params={'encryption':'none','security':'reality','type':'xhttp','sni':sni,'fp':'chrome','pbk':public,'sid':sid,'spx':'/','path':path,'mode':mode}
+    (p/f'vless-{mode}.txt').write_text(f'vless://{uid}@{addr}:{port}?{urllib.parse.urlencode(params)}#HVOROST-v5-{mode}\n')
 PY
 say 'Validating configs before replacing service configuration'
 "$CANDIDATE" run -test -config "$TMP/server.json"
-"$CANDIDATE" run -test -config "$TMP/client.json"
-"$CANDIDATE" run -test -config "$TMP/client-edge.json"
+"$CANDIDATE" run -test -config "$TMP/client-stream-one.json"
+"$CANDIDATE" run -test -config "$TMP/client-stream-up.json"
 CHANGED=1
-if [[ $MODE == replace ]]; then
- systemctl stop xray
- install -o root -g root -m 0755 "$CANDIDATE" "$XRAY.new"
- mv -f -- "$XRAY.new" "$XRAY"
-fi
 install -o root -g "$SERVICE_GROUP" -m 0640 "$TMP/server.json" "$CONF.new"
 mv -f -- "$CONF.new" "$CONF"
 systemctl enable xray
@@ -208,14 +182,17 @@ def test(name):
   if not any(r['ok'] for r in results):
    log.seek(0); print(log.read(),file=sys.stderr)
  return {'ok':any(r['ok'] for r in results),'results':results}
-tests={name:test(name) for name in ('client.json','client-edge.json')}
+tests={name:test(name) for name in ('client-stream-one.json','client-stream-up.json')}
 selected=next((name for name,r in tests.items() if r['ok']),None)
 status={'version':subprocess.check_output([xray,'version'],text=True).splitlines()[0],'local_https_ok':bool(selected),'selected':selected,'external_client_tested':False,'tests':tests}
 (p/'status.json').write_text(json.dumps(status,indent=2)+'\n')
 if selected is None: raise SystemExit('Neither HTTPS test passed')
 shutil.copyfile(p/selected,p/'client-selected.json')
-if selected=='client-edge.json': shutil.copyfile(p/'vless-edge.txt',p/'vless.txt')
-if not tests['client-edge.json']['ok']: (p/'vless-edge.txt').unlink()
+mode=selected.removeprefix('client-').removesuffix('.json')
+shutil.copyfile(p/f'vless-{mode}.txt',p/'vless.txt')
+for name,result in tests.items():
+ if not result['ok']: (p/f"vless-{name.removeprefix('client-').removesuffix('.json')}.txt").unlink()
+
 
 PY
 if command -v ufw >/dev/null && LC_ALL=C ufw status | grep -q '^Status: active'; then
@@ -225,20 +202,24 @@ fi
 say 'Writing client files and QR'
 printf %s "$(cat "$TMP/vless.txt")" | qrencode -t PNG -o "$TMP/qr.png"
 install -d -m 0700 "$OUT"
-for f in client.json client-modern.json client-edge.json client-selected.json vless.txt qr.png status.json; do install -m 0600 "$TMP/$f" "$OUT/$f"; done
-rm -f -- "$OUT/vless-edge.txt" "$OUT/qr-edge.png"
-if [[ -f $TMP/vless-edge.txt ]]; then
- install -m 0600 "$TMP/vless-edge.txt" "$OUT/vless-edge.txt"
- qrencode -t PNG -o "$OUT/qr-edge.png" < "$OUT/vless-edge.txt"
-fi
+for f in client-stream-one.json client-stream-up.json client-selected.json vless.txt qr.png status.json; do install -m 0600 "$TMP/$f" "$OUT/$f"; done
+for mode in stream-one stream-up; do
+ rm -f -- "$OUT/vless-$mode.txt" "$OUT/qr-$mode.png"
+ if [[ -f $TMP/vless-$mode.txt ]]; then
+  install -m 0600 "$TMP/vless-$mode.txt" "$OUT/vless-$mode.txt"
+  printf %s "$(cat "$OUT/vless-$mode.txt")" | qrencode -t PNG -o "$OUT/qr-$mode.png"
+ fi
+ install -m 0600 "$TMP/client-$mode.json.log" "$OUT/client-$mode.log"
+done
 SUCCESS=1
 say 'LOCAL HTTPS TEST PASSED. External HAPP / Material Xray test is still required.'
 cat "$OUT/status.json"
 printf 'Server: %s:%s\nFiles: %s\nBackup: %s\n' "$SERVER_ADDR" "$PORT" "$OUT" "$BACKUP"
 cat "$OUT/vless.txt"
 printf %s "$(cat "$OUT/vless.txt")" | qrencode -t ANSIUTF8 || true
-
-if [[ -f $OUT/vless-edge.txt && $(cat "$OUT/vless-edge.txt") != $(cat "$OUT/vless.txt") ]]; then
- printf '\nAlternative locally tested Edge profile:\n'
- cat "$OUT/vless-edge.txt"
-fi
+for mode in stream-one stream-up; do
+ if [[ -f $OUT/vless-$mode.txt && $(cat "$OUT/vless-$mode.txt") != $(cat "$OUT/vless.txt") ]]; then
+  printf '\nAlternative locally tested profile (%s):\n' "$mode"
+  cat "$OUT/vless-$mode.txt"
+ fi
+done
