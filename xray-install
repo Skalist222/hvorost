@@ -5,7 +5,7 @@ export LC_ALL=C
 
 # Fresh Ubuntu VPS, systemd. Override defaults using environment variables.
 PORT=${PORT:-23356}
-SNI=${SNI:-apple.com}
+SNI=${SNI:-www.apple.com}
 SERVICE_NAME=${SERVICE_NAME:-api}
 FINGERPRINT=${FINGERPRINT:-edge}
 SERVER_ADDR=${SERVER_ADDR:-}
