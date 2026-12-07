@@ -1,0 +1,19 @@
+{
+  "dns": {"queryStrategy":"UseIP","servers":["8.8.8.8","8.8.4.4"]},
+  "inbounds": [
+    {"listen":"127.0.0.1","port":10808,"protocol":"socks","settings":{"auth":"noauth","udp":true},"sniffing":{"destOverride":["http","tls","quic"],"enabled":true,"routeOnly":false},"tag":"socks"},
+    {"listen":"127.0.0.1","port":10809,"protocol":"http","settings":{"allowTransparent":false},"sniffing":{"destOverride":["http","tls","quic"],"enabled":true,"routeOnly":false},"tag":"http"}
+  ],
+  "log":{"access":"/private/var/mobile/Containers/Shared/AppGroup/D073A3C5-F0B4-424C-950D-4425DBEEB284/Library/Application Support/Xray/logs/access.log","dnsLog":true,"loglevel":"Warning"},
+  "outbounds":[
+    {"fragment":{"interval":"10-20","length":"50-100","packets":"1-3"},"protocol":"vless","settings":{"vnext":[{"address":"{{SERVER_ADDR}}","port":23356,"users":[{"encryption":"none","flow":"","id":"{{UUID}}"}]}]},"streamSettings":{"grpcSettings":{"authority":"","mode":false,"serviceName":"{{SERVICE_NAME}}"},"network":"grpc","realitySettings":{"fingerprint":"edge","publicKey":"{{PUBLIC_KEY}}","serverName":"{{SNI}}","shortId":"{{SHORT_ID}}"},"security":"reality"},"tag":"proxy"},
+    {"protocol":"freedom","tag":"direct"},
+    {"protocol":"blackhole","tag":"block"}
+  ],
+  "remarks":"{{REMARK}}",
+  "routing":{"domainMatcher":"hybrid","domainStrategy":"IPIfNonMatch","rules":[
+    {"domain":["oneme.ru","max.ru"],"outboundTag":"block","type":"field"},
+    {"outboundTag":"direct","protocol":["bittorrent"],"type":"field"},
+    {"domain":["avito.st","domain:yandex.com","domain:yandex.net","regexp:.*\\.ru$","regexp:.*\\.xn—p1ai$","regexp:.*\\.xn—p1acf$","regexp:.*\\.xn—p1ag$"],"outboundTag":"direct","type":"field"}
+  ]}
+}

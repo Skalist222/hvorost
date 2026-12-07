@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.log
+qr.png
+vless.txt
+status.json
+client-selected.json
