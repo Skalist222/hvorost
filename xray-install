@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+export LC_ALL=C
+
+# Fresh Ubuntu VPS, systemd. Override defaults using environment variables.
+PORT=${PORT:-23356}
+SNI=${SNI:-apple.com}
+SERVICE_NAME=${SERVICE_NAME:-api}
+FINGERPRINT=${FINGERPRINT:-edge}
+SERVER_ADDR=${SERVER_ADDR:-}
+REMARK=${REMARK:-Xray-REALITY}
+XRAY_VERSION=${XRAY_VERSION:-}
+CONFIG=/usr/local/etc/xray/config.json
+EXPORT_DIR=/root/xray-client
+XRAY=/usr/local/bin/xray
+INSTALLER_URL=https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh
+
+info() { printf '\n[+] %s\n' "$*"; }
+die() { printf '\n[!] %s\n' "$*" >&2; exit 1; }
+[[ $EUID -eq 0 ]] || die 'Run as root: sudo bash xray-install'
+[[ -r /etc/os-release ]] || die 'Cannot identify OS'
+. /etc/os-release
+[[ ${ID:-} == ubuntu ]] || die 'This installer is intended for Ubuntu'
+[[ -d /run/systemd/system ]] || die 'A running systemd is required'
+[[ $PORT =~ ^[0-9]{1,5}$ ]] || die 'Invalid PORT'
+PORT=$((10#$PORT))
+(( PORT >= 1 && PORT <= 65535 )) || die 'Invalid PORT'
+[[ $SNI =~ ^[a-zA-Z0-9.-]+$ && $SNI == *.* ]] || die 'Invalid SNI'
+[[ $SERVICE_NAME =~ ^[a-zA-Z0-9_-]+$ ]] || die 'Invalid SERVICE_NAME'
+[[ ! -e $CONFIG && ! -e $EXPORT_DIR && ! -e $XRAY ]] || die 'Existing Xray installation/configuration found. Refusing to overwrite it.'
+if command -v ss >/dev/null && [[ -n $(ss -H -ltn "sport = :$PORT") ]]; then
+    die "TCP port $PORT is already occupied"
+fi
+
+WORK=$(mktemp -d)
+trap 'rm -rf -- "$WORK"' EXIT
+trap 'printf "\n[!] Installation failed at line %s. Check the preceding output.\n" "$LINENO" >&2' ERR
+
+info 'Installing dependencies'
+apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl openssl qrencode python3 iproute2
+[[ -z $(ss -H -ltn "sport = :$PORT") ]] || die "TCP port $PORT is already occupied"
+
+if [[ -z $SERVER_ADDR ]]; then
+    info 'Detecting public IPv4 address (api.ipify.org)'
+    SERVER_ADDR=$(curl -4fsS --connect-timeout 5 --max-time 12 https://api.ipify.org) || die 'Cannot detect IP. Set SERVER_ADDR explicitly.'
+fi
+python3 - "$SERVER_ADDR" <<'PY'
+import ipaddress, re, sys
+addr = sys.argv[1]
+try:
+    ipaddress.IPv4Address(addr)
+except ValueError:
+    if len(addr) > 253 or not all(re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label) for label in addr.split('.')) or '.' not in addr:
+        sys.exit('SERVER_ADDR must be an IPv4 address or DNS hostname')
+PY
+
+info "Checking REALITY target: $SNI:443 (TLS 1.3, ALPN h2, certificate)"
+if ! timeout 15 openssl s_client -connect "$SNI:443" -servername "$SNI" -verify_hostname "$SNI" -verify_return_error -tls1_3 -alpn h2 </dev/null >"$WORK/tls-check" 2>&1 || ! grep -q 'ALPN protocol: h2' "$WORK/tls-check"; then
+    die "Target failed TLS/HTTP2 check. Choose a reachable compatible SNI and rerun."
+fi
+
+info 'Installing Xray-core using the official XTLS installer'
+curl -fsSL --retry 3 "$INSTALLER_URL" -o "$WORK/official-install.sh"
+if [[ -n $XRAY_VERSION ]]; then
+    bash "$WORK/official-install.sh" install --version "$XRAY_VERSION"
+else
+    bash "$WORK/official-install.sh" install
+fi
+[[ -x $XRAY && -f $CONFIG ]] || die 'Official installer did not create expected files'
+
+info 'Generating unique UUID, REALITY keys and short ID'
+UUID=$($XRAY uuid)
+KEYS=$($XRAY x25519)
+PRIVATE_KEY=$(printf '%s\n' "$KEYS" | awk -F: 'tolower($1) ~ /^private ?key$/ {gsub(/[[:space:]]/,"",$2); print $2; exit}')
+PUBLIC_KEY=$(printf '%s\n' "$KEYS" | awk -F: 'tolower($1) ~ /^(public ?key|password( \(public ?key\))?)$/ {gsub(/[[:space:]]/,"",$2); print $2; exit}')
+unset KEYS
+[[ $PRIVATE_KEY =~ ^[A-Za-z0-9_-]{43}$ && $PUBLIC_KEY =~ ^[A-Za-z0-9_-]{43}$ ]] || die 'Could not parse Xray x25519 output'
+SHORT_ID=$(openssl rand -hex 8)
+
+info 'Creating server and client configurations'
+export PORT SNI SERVICE_NAME FINGERPRINT SERVER_ADDR REMARK UUID PRIVATE_KEY PUBLIC_KEY SHORT_ID WORK
+python3 - <<'PY'
+import json, os, pathlib, urllib.parse, uuid
+p = pathlib.Path(os.environ['WORK'])
+e = os.environ
+uuid.UUID(e['UUID'])
+port = int(e['PORT'])
+server = {
+    'log': {'loglevel': 'warning'},
+    'inbounds': [{
+        'listen': '0.0.0.0', 'port': port, 'protocol': 'vless', 'tag': 'vless-in',
+        'settings': {'clients': [{'id': e['UUID']}], 'decryption': 'none'},
+        'streamSettings': {
+            'network': 'grpc', 'security': 'reality',
+            'realitySettings': {'show': False, 'target': e['SNI'] + ':443', 'xver': 0,
+                                'serverNames': [e['SNI']], 'privateKey': e['PRIVATE_KEY'],
+                                'shortIds': [e['SHORT_ID']]},
+            'grpcSettings': {'serviceName': e['SERVICE_NAME'], 'multiMode': False}
+        }
+    }],
+    'outbounds': [{'protocol': 'freedom', 'tag': 'direct'}, {'protocol': 'blackhole', 'tag': 'block'}]
+}
+sniffing = {'destOverride': ['http', 'tls', 'quic'], 'enabled': True, 'routeOnly': False}
+client = {
+    'dns': {'queryStrategy': 'UseIP', 'servers': ['8.8.8.8', '8.8.4.4']},
+    'inbounds': [
+        {'listen': '127.0.0.1', 'port': 10808, 'protocol': 'socks', 'tag': 'socks',
+         'settings': {'auth': 'noauth', 'udp': True}, 'sniffing': sniffing},
+        {'listen': '127.0.0.1', 'port': 10809, 'protocol': 'http', 'tag': 'http',
+         'settings': {'allowTransparent': False}, 'sniffing': sniffing}
+    ],
+    'log': {'loglevel': 'warning', 'dnsLog': True},
+    'outbounds': [{
+        'protocol': 'vless', 'tag': 'proxy',
+        'settings': {'vnext': [{'address': e['SERVER_ADDR'], 'port': port,
+                                'users': [{'id': e['UUID'], 'encryption': 'none', 'flow': ''}]}]},
+        'streamSettings': {'network': 'grpc', 'security': 'reality',
+                           'grpcSettings': {'authority': '', 'multiMode': False, 'serviceName': e['SERVICE_NAME']},
+                           'realitySettings': {'fingerprint': e['FINGERPRINT'], 'password': e['PUBLIC_KEY'],
+                                               'serverName': e['SNI'], 'shortId': e['SHORT_ID']}}
+    }, {'protocol': 'freedom', 'tag': 'direct'}, {'protocol': 'blackhole', 'tag': 'block'}],
+    'remarks': e['REMARK'],
+    'routing': {'domainMatcher': 'hybrid', 'domainStrategy': 'IPIfNonMatch', 'rules': [
+        {'type': 'field', 'domain': ['domain:oneme.ru', 'domain:max.ru'], 'outboundTag': 'block'},
+        {'type': 'field', 'protocol': ['bittorrent'], 'outboundTag': 'direct'},
+        {'type': 'field', 'domain': ['domain:avito.st', 'domain:yandex.com', 'domain:yandex.net',
+                                     r'regexp:.*\.ru$', r'regexp:.*\.xn--p1ai$',
+                                     r'regexp:.*\.xn--p1acf$', r'regexp:.*\.xn--p1ag$'], 'outboundTag': 'direct'}
+    ]}
+}
+for name, data in [('server.json', server), ('client.json', client)]:
+    (p / name).write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
+# Older client builds may expect the previous field name.
+reality = client['outbounds'][0]['streamSettings']['realitySettings']
+reality['publicKey'] = reality.pop('password')
+(p / 'client-legacy.json').write_text(json.dumps(client, ensure_ascii=False, indent=2) + '\n')
+params = {'encryption': 'none', 'security': 'reality', 'type': 'grpc', 'sni': e['SNI'],
+          'fp': e['FINGERPRINT'], 'pbk': e['PUBLIC_KEY'], 'sid': e['SHORT_ID'],
+          'serviceName': e['SERVICE_NAME'], 'mode': 'gun'}
+link = 'vless://{}@{}:{}?{}#{}'.format(e['UUID'], e['SERVER_ADDR'], port,
+          urllib.parse.urlencode(params), urllib.parse.quote(e['REMARK'], safe=''))
+(p / 'vless.txt').write_text(link + '\n')
+PY
+unset PRIVATE_KEY PUBLIC_KEY UUID SHORT_ID
+
+info 'Validating Xray configurations'
+"$XRAY" run -test -config "$WORK/server.json"
+"$XRAY" run -test -config "$WORK/client.json"
+
+# Preserve the permissions/ownership chosen by the official installer.
+cp -- "$WORK/server.json" "$CONFIG"
+systemctl enable xray.service
+systemctl restart xray.service
+sleep 2
+if ! systemctl is-active --quiet xray.service || [[ -z $(ss -H -ltn "sport = :$PORT") ]]; then
+    journalctl -u xray.service -n 25 --no-pager >&2 || true
+    die 'Xray is not listening as expected'
+fi
+
+if command -v ufw >/dev/null && ufw status | grep -q '^Status: active'; then
+    info "Allowing TCP $PORT in active UFW firewall"
+    ufw allow "$PORT/tcp"
+fi
+
+install -d -m 700 "$EXPORT_DIR"
+for f in client.json client-legacy.json vless.txt; do
+    install -m 600 "$WORK/$f" "$EXPORT_DIR/$f"
+done
+printf '%s' "$(cat "$EXPORT_DIR/vless.txt")" | qrencode -t PNG -s 8 -o "$EXPORT_DIR/qr.png"
+chmod 600 "$EXPORT_DIR/qr.png"
+
+info "Xray is active on TCP $PORT"
+printf 'Server config: %s\nClient files: %s\n\n' "$CONFIG" "$EXPORT_DIR"
+cat "$EXPORT_DIR/vless.txt"
+printf '\nScan this QR with your VLESS client:\n\n'
+printf '%s' "$(cat "$EXPORT_DIR/vless.txt")" | qrencode -t ANSIUTF8
+printf '\nAllow TCP %s also in your VPS provider firewall if applicable.\n' "$PORT"
+printf 'QR again: see qr.png or run qrencode with the VLESS link in a root shell.\n'
+printf 'Keep client files private. Do not commit generated files to GitHub.\n'
