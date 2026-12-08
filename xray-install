@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+#Добавляем репозиторий Ubuntu, чтобы избежать проблем с зеркалами
+sudo sed -i 's|ru.archive.ubuntu.com|archive.ubuntu.com|g' /etc/apt/sources.list.d/ubuntu.sources
+#Обновляем список пакетов
+sudo apt update
 set -Eeuo pipefail
 umask 077
 MODE=${1:-install}
